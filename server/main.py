@@ -2705,6 +2705,16 @@ async def edit_schematic(ctx: Context, sheet_path: str, operations: list, unit: 
                         [snap_to_wire_end] (true, or a search radius in
                         unit: puts the label on the nearest wire end to its
                         target, 100 mil by default)
+      add_note          x, y (bottom left), width, height, text (a line
+                        break is \\n), [font_id], [author], [allow_overflow]:
+                        a note, wrapped and clipped to its box. Refused when
+                        the text would not fit (Altium cuts it off) unless
+                        allow_overflow; the fit uses the SAVED sheet's fonts.
+      edit_note         x, y (the note's bottom left corner now), [to_x,
+                        to_y], [width, height], [text], [allow_overflow]:
+                        the note, found by that corner; fit checked as for
+                        add_note against the saved sheet. A note's text and
+                        size can be read with list_schematic_text.
       delete_at         kind (wire, net_label, power_port, junction, no_erc,
                         port, note), x, y, [text]: removes the object
                         located at the point, or every wire passing through
@@ -2773,6 +2783,25 @@ async def edit_schematic(ctx: Context, sheet_path: str, operations: list, unit: 
     lines, error = sch_edit.encode_operations(operations, unit)
     if error:
         return json.dumps({"success": False, "error": error})
+    note_ops = any(isinstance(op, dict) and op.get("op") in ("add_note", "edit_note") for op in operations)
+    snapshot_info = None
+    if note_ops:
+        import schematic_text
+        try:
+            problems = schematic_text.check_note_ops(sheet_path, operations, unit)
+        except Exception as e:
+            problems = [f"could not check the text fit: {e}"]
+        if problems:
+            return json.dumps({"success": False, "error": "Altium was not touched", "problems": problems}, indent=2)
+        # Note operations take a snapshot, undone with rollback_altium_script
+        snap_id = time.strftime("Edit_%Y%m%d_%H%M%S")
+        snap_dir = _sandbox().snapshot_dir(snap_id)
+        try:
+            sandbox.take_snapshot(snap_dir, [sheet_path])
+        except OSError as e:
+            return json.dumps({"success": False, "error": f"no snapshot, so nothing was changed: {e}"})
+        snapshot_info = {"run_id": snap_id, "files": [sheet_path],
+                         "rollback": f"rollback_altium_script(run_id='{snap_id}')"}
     logger.info(f"Editing {sheet_path}: {len(lines)} operations")
     # Part names and parameter values may hold text that is not plain ASCII
     write_altium_text(EXCHANGE_DIR / "sch_edit_spec.txt", "\n".join(lines) + "\n")
@@ -2782,6 +2811,13 @@ async def edit_schematic(ctx: Context, sheet_path: str, operations: list, unit: 
         return json.dumps({"success": False,
                            "error": f"Failed to edit the sheet: {response.get('error', 'unknown error')}"})
     result = response.get("result", {})
+    if snapshot_info:
+        try:
+            sandbox.record_run_end(_sandbox().snapshot_dir(snapshot_info["run_id"]), [])
+        except OSError as e:
+            logger.warning(f"could not record the snapshot's end state: {e}")
+        if isinstance(result, dict):
+            result["snapshot"] = snapshot_info
     if isinstance(result, str):
         return result
     if result.get("errors"):
@@ -2883,6 +2919,70 @@ async def check_schematic(ctx: Context, path: str, max_issues_per_sheet: int = 1
         results.append(r)
     return json.dumps({"success": True, "sheets": len(sheets), "issue_counts": totals,
                        "results": results}, indent=1)
+
+@_tool(read_only=True)
+async def list_schematic_text(ctx: Context, path: str, kinds: list = None, text: str = "", sheet: str = "",
+                              problems_only: bool = False, offset: int = 0, limit: int = 100,
+                              out_file: str = "") -> str:
+    """
+    List the notes, text frames and free text labels of a schematic sheet or of
+    every sheet of a project, and check that each note and text frame holds
+    its text. Reads the SAVED .SchDoc files, with no Altium involved (so
+    nothing leaks there, and unsaved edits are not seen: save first).
+
+    The fit check wraps the text to the box with the sheet's own font, as
+    Altium does, and compares the height of the lines with the box. Its
+    status is "fits", "tight" (over by at most 1.5%) or "overflow": Altium
+    clips the text to the box, so overflow means text is cut off. It is
+    calibrated for Times New Roman (10 pt, 1.13 em per line) on a note Altium
+    drew; another font or a text frame's margin (taken as 0) may be a little
+    off, so the reply carries the numbers (text and box size in mil).
+
+    Args:
+        path (str): A .SchDoc or a .PrjPcb (all its sheets).
+        kinds (list): Any of "note", "text_frame", "label". Default: all.
+        text (str): Only items whose text contains this (case ignored;
+            wildcards allowed).
+        sheet (str): Only this sheet file name (wildcards allowed).
+        problems_only (bool): Only notes and frames that are not "fits".
+        offset, limit (int): Paging; limit 0 for everything.
+        out_file (str): Write the full selection to this .json path instead.
+
+    Returns:
+        str: JSON with total, matched, next_offset and items [{sheet, kind,
+             id, text, x_mil, y_mil, corner_x_mil, corner_y_mil, font_id,
+             hidden, author, fit{...}}]. Labels have text_width_mil,
+             text_height_mil and orientation instead of corner and fit.
+             "id" is the object's UNIQUEID.
+    """
+    import schematic_check
+    import schematic_text
+
+    target = Path(path)
+    if not target.is_file():
+        return json.dumps({"success": False, "error": f"not a file: {path}"})
+    sheets = schematic_check.project_sheets(target) if target.suffix.lower() == ".prjpcb" else [target]
+    items, errors = [], []
+    for sheet_path in sheets:
+        try:
+            items += schematic_text.read_sheet_text(sheet_path)
+        except Exception as e:
+            errors.append(f"{sheet_path.name}: {e}")
+    chosen = schematic_text.select(items, kinds=kinds, text=text, sheet=sheet, problems_only=problems_only)
+    reply = {"success": True, "sheets": len(sheets), "total": len(items), "matched": len(chosen)}
+    if errors:
+        reply["errors"] = errors
+    if out_file:
+        Path(out_file).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_file).write_text(json.dumps(chosen, indent=1, ensure_ascii=False), encoding="utf-8")
+        reply["file"] = out_file
+        return json.dumps(reply, indent=1, ensure_ascii=False)
+    offset = max(0, int(offset))
+    page = chosen[offset:offset + limit] if limit else chosen[offset:]
+    reply.update(offset=offset, returned=len(page),
+                 next_offset=offset + len(page) if offset + len(page) < len(chosen) else None, items=page)
+    return json.dumps(reply, indent=1, ensure_ascii=False)
+
 
 @_tool(read_only=True)
 async def check_hierarchy(ctx: Context, project: str, min_severity: str = "warning",
@@ -6636,6 +6736,12 @@ async def get_screenshot(ctx: Context, target: str = None, view_type: str = None
     Altium comes to the front for about a second, because it only paints what
     is on screen; the window that was in front then gets the foreground back.
 
+    When a window of another program (an overlay, a chat window) lies over
+    the area, Altium's own window is asked to paint itself instead of
+    copying the screen, so the picture holds nothing of that program;
+    "captured_by": "PrintWindow" and "covered_by" say so. A "dialog" capture
+    is still refused in that case.
+
     Altium's own windows over a "current", "document" or "region" capture
     are checked too: with one of its dialogs over the area nothing is
     captured and the error names the dialog (see get_altium_windows and
@@ -6904,6 +7010,43 @@ def _grab_screen_rect(rect) -> Image.Image:
         win32gui.ReleaseDC(desktop, hwnd_dc)
 
 
+def _print_window_rect(hwnd, rect) -> Optional[Image.Image]:
+    """The part rect (screen pixels) of a top-level window, as the window
+    paints itself (PrintWindow, PW_RENDERFULLCONTENT): windows of other
+    programs over it are not in the picture. None when the window cannot do it."""
+    import ctypes
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    width, height = right - left, bottom - top
+    hwnd_dc = win32gui.GetWindowDC(hwnd)
+    mfc_dc = save_dc = bitmap = None
+    try:
+        mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+        save_dc = mfc_dc.CreateCompatibleDC()
+        bitmap = win32ui.CreateBitmap()
+        bitmap.CreateCompatibleBitmap(mfc_dc, width, height)
+        save_dc.SelectObject(bitmap)
+        if not ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2):
+            return None
+        bits = bitmap.GetInfo()
+        img = Image.frombuffer('RGB', (bits['bmWidth'], bits['bmHeight']),
+                               bitmap.GetBitmapBits(True), 'raw', 'BGRX', 0, 1)
+        box = (rect[0] - left, rect[1] - top, rect[2] - left, rect[3] - top)
+        if box[0] < 0 or box[1] < 0 or box[2] > width or box[3] > height:
+            return None
+        return img.crop(box)
+    except Exception as e:
+        logger.warning(f"PrintWindow capture failed: {e}")
+        return None
+    finally:
+        if save_dc is not None:
+            save_dc.DeleteDC()
+        if bitmap is not None and bitmap.GetHandle():
+            win32gui.DeleteObject(bitmap.GetHandle())
+        if mfc_dc is not None:
+            mfc_dc.DeleteDC()
+        win32gui.ReleaseDC(hwnd, hwnd_dc)
+
+
 def _run_dpi_aware(fn):
     """Run fn with this thread per-monitor DPI aware, so window rectangles
     and the screen copy are both in physical pixels (see get_screenshot)."""
@@ -7076,19 +7219,30 @@ async def _target_screenshot(t, zoom_to, open_if_closed, hide_floating_panels=Fa
                 programs = [os.path.basename(win_processes.image_path(w.pid)) for w in cover]
                 return {"success": False, "error": screenshot_target.covering_error(programs)}
             cover = covered()
-            if cover:
-                return refuse(cover)
-            img = _grab_screen_rect(rect)
-            # A view that was just opened or switched to can still be unpainted
-            # (all one colour): give it up to about 5 s more
             tries = 0
-            while screenshot_target.is_blank(img) and tries < 10 and t.kind != "region":
-                time.sleep(0.5)
-                tries += 1
+            img = None
+            if cover and t.kind != "dialog":
+                # Another program's window (an overlay, a chat) lies over the area:
+                # a screen copy would show it. Ask Altium's own window to paint
+                # itself instead; that holds nothing of other programs.
+                img = _print_window_rect(hwnd, rect)
+                if img is not None:
+                    info["captured_by"] = "PrintWindow"
+                    info["covered_by"] = sorted({os.path.basename(win_processes.image_path(w.pid))
+                                                 for w in cover})
+            if img is None:
+                if cover:
+                    return refuse(cover)
                 img = _grab_screen_rect(rect)
-            cover = covered()
-            if cover:
-                return refuse(cover)
+                # A view that was just opened or switched to can still be unpainted
+                # (all one colour): give it up to about 5 s more
+                while screenshot_target.is_blank(img) and tries < 10 and t.kind != "region":
+                    time.sleep(0.5)
+                    tries += 1
+                    img = _grab_screen_rect(rect)
+                cover = covered()
+                if cover:
+                    return refuse(cover)
             if t.kind in ("current", "document", "region"):
                 # a dialog Altium opened while the capture was being taken
                 refusal, _ = screenshot_target.altium_windows_over(rect, _altium_window_list(hwnd, pid))
@@ -8024,11 +8178,16 @@ async def list_open_documents(ctx: Context) -> str:
     Returns:
         str: JSON with documents [{path, kind, modified, active}]: kind as
              Altium names it (PCB, SCH, PCBLIB, ...), modified when it has
-             unsaved changes, active for the one in front
+             unsaved changes, active for the one in front; plus unsaved, the
+             paths of the modified documents
     """
     result, error = await _bridge_json("list_open_documents", {})
     if error:
         return json.dumps({"success": False, "error": error})
+    if isinstance(result, dict) and isinstance(result.get("documents"), list):
+        # Which documents are unsaved, by path: the caller should not have to scan the list.
+        result["unsaved"] = [d.get("path") for d in result["documents"]
+                             if isinstance(d, dict) and d.get("modified")]
     return json.dumps(result, indent=2)
 
 
@@ -8151,6 +8310,196 @@ async def get_project_components(ctx: Context, include_parameters: bool = False,
     return project_components.compact_json(project_components.select(
         data, designators=designators, sheet=sheet, offset=offset, limit=limit,
         parameter_names=parameter_names))
+
+
+@_tool(read_only=True)
+async def export_project_data(ctx: Context, out_dir: str, project_path: str = "", designators: list = None,
+                              sheet: str = "", part_number: str = "", part_number_parameter: str = "MPN",
+                              include_parameters: bool = True) -> str:
+    """
+    Export the whole compiled project to CSV files in out_dir: components.csv
+    (every parameter as a column, plus the fitted state in each variant),
+    pins.csv (every pin with its flattened net) and variants.csv. Nothing is
+    saved or changed in Altium; the only files written are those three.
+
+    Altium is read once, in one pass, and the files can then be read as often
+    as needed: prefer this to calling the component and pin tools again and
+    again, because every read of Altium's objects leaks memory in Altium
+    that only a restart returns. The reply shows Altium's memory before and
+    after.
+
+    The filters only choose what is written; Altium reads everything either
+    way.
+
+    Args:
+        out_dir (str): Folder for the files; created if missing. Existing
+            files of those names are overwritten.
+        project_path (str): Full path of the .PrjPcb; empty for the focused one.
+        designators (list): Only these, wildcards allowed: ["R*", "U1"].
+        sheet (str): Only this sheet by file name; wildcards allowed.
+        part_number (str): Only parts whose part_number_parameter matches
+            (wildcards allowed, case ignored).
+        part_number_parameter (str): The parameter holding the part number.
+        include_parameters (bool): False skips the parameters, which makes
+            the read cheaper for Altium.
+
+    Returns:
+        str: JSON with the three file paths, counts and Altium's memory.
+    """
+    import bulk_export
+
+    if not out_dir:
+        return json.dumps({"success": False, "error": "out_dir is required"})
+    path, error = _project_path(project_path)
+    if error:
+        return json.dumps({"success": False, "error": error})
+    before = altium_resources()
+    data, error = await _bridge_json("export_project_data",
+                                     {"project_path": path, "include_parameters": include_parameters})
+    if error:
+        return json.dumps({"success": False, "error": error})
+    summary = bulk_export.write_export(data, out_dir, designators=designators, sheet=sheet,
+                                       part_number=part_number, part_number_parameter=part_number_parameter)
+    after = altium_resources()
+    summary.update(success=True, project_path=data.get("project_path", path),
+                   unsaved_in_altium=data.get("unsaved_in_altium", []))
+    if before and after:
+        summary["altium_memory_mb"] = {"before": round(before["private_mb"]), "after": round(after["private_mb"])}
+    return json.dumps(summary, indent=1, ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def export_pcb_data(ctx: Context, out_dir: str, pcb_path: str = "", project_path: str = "") -> str:
+    """
+    Export the board's own data to CSV files in out_dir: components.csv
+    (designator, footprint, comment), pads.csv (every pad with its net),
+    net_classes.csv and component_classes.csv (one row per member) and
+    rooms.csv. Read-only: nothing is saved or changed in Altium, and a board
+    that was closed is opened for the read and closed again.
+
+    Not included: positions, rotation and layer of each component (use
+    get_component_data per designator, or objects_in_area with kinds
+    ["component"]), tracks, vias and polygons (query_objects, get_pour_report).
+    The built-in classes (All Components, All Nets) are left out.
+
+    Args:
+        out_dir (str): Folder for the files; created if missing. Existing
+            files of those names are overwritten.
+        pcb_path (str): Full path of the .PcbDoc; empty: the PCB of the project.
+        project_path (str): The .PrjPcb to take the PCB from; empty: the focused one.
+
+    Returns:
+        str: JSON with the file paths and the counts.
+    """
+    import pcb_export
+
+    if not out_dir:
+        return json.dumps({"success": False, "error": "out_dir is required"})
+    board = long_path(pcb_path) if pcb_path else ""
+    if not board:
+        path, error = _project_path(project_path)
+        if error:
+            return json.dumps({"success": False, "error": error})
+        source, error = await _bridge_json("get_eco_source", {"project_path": path})
+        if error:
+            return json.dumps({"success": False, "error": error})
+        board = source.get("pcb_path", "")
+        if not board:
+            return json.dumps({"success": False, "error": "the project has no PCB; give pcb_path"})
+    data, error = await _bridge_json("get_eco_target", {"pcb_path": board})
+    if error:
+        return json.dumps({"success": False, "error": error})
+    summary = pcb_export.write_export(data, out_dir)
+    summary["success"] = True
+    return json.dumps(summary, indent=1, ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def get_net_name_sources(ctx: Context, project_path: str = "", net: list = None, kind: str = "",
+                               sheet: str = "", flagged_only: bool = False, named_only: bool = False,
+                               offset: int = 0, limit: int = 100, max_sources: int = 20,
+                               out_file: str = "") -> str:
+    """
+    List the flattened nets of the compiled project and the objects that name
+    each one: net labels, power ports, ports and sheet entries, with the
+    sheet and position (mil) of each. Read from Altium's own compiled nets,
+    so repeated channels come out as Altium flattened them. Nothing is
+    saved or changed; one compile and one read, so it costs Altium little.
+
+    A repeated sheet puts one copy of each object into the flattened design
+    per instance; copies at the same place are collapsed into one source with
+    "instances" set to their number.
+
+    Each net carries flags where something is worth a look:
+      alias - named by more than one distinct label or power port text;
+      port_renamed - a port or sheet entry has a different text than the net;
+      shared_by_instances - the same object of a repeated sheet lands on this
+        net in several instances. For a power port that is what global means:
+        the channels are joined through it. Fine for GND, a bug for a
+        per-channel rail.
+    Nets with no source at all are auto-named (NetR1_1) and have none.
+    Sheet entries may not show on a flattened net in every project; none did
+    on the one this was tested on.
+
+    Args:
+        project_path (str): Full path of the .PrjPcb; empty for the focused one.
+        net (list): Only nets matching these patterns, e.g. ["V*", "GND"].
+        kind (str): Only sources of this kind: net_label, power_port, port,
+            sheet_entry. Nets without one are dropped.
+        sheet (str): Only sources on this sheet file (wildcards allowed).
+        flagged_only (bool): Only nets that have a flag.
+        named_only (bool): Skip auto-named nets.
+        offset, limit (int): Paging; limit 0 for everything.
+        max_sources (int): A net with more sources than this (GND can have
+            hundreds) returns the first ones plus sources_omitted and
+            sources_per_sheet; 0 for all. Not applied to out_file.
+        out_file (str): Write the full selection to this .json or .csv path
+            instead of returning it (the reply then has counts only).
+
+    Returns:
+        str: JSON with total, matched, next_offset and nets
+             [{net, pins, sources[{kind, text, sheet, x_mil, y_mil}], flags[]}].
+    """
+    import csv
+    from collections import Counter
+    import net_sources
+
+    path, error = _project_path(project_path)
+    if error:
+        return json.dumps({"success": False, "error": error})
+    data, error = await _bridge_json("export_net_sources", {"project_path": path})
+    if error:
+        return json.dumps({"success": False, "error": error})
+    project = data.get("project_path") or path
+    nets = net_sources.select(net_sources.group(data), net=net, kind=kind, sheet=sheet,
+                              flagged_only=flagged_only, named_only=named_only)
+    reply = {"success": True, "project_path": project, "total_nets": len(data.get("nets", [])),
+             "matched": len(nets), "unsaved_in_altium": data.get("unsaved_in_altium", [])}
+    if out_file:
+        target = Path(out_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.suffix.lower() == ".csv":
+            with open(target, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(["net", "pins", "kind", "text", "sheet", "x_mil", "y_mil", "flags"])
+                for n in nets:
+                    for s in n["sources"] or [{}]:
+                        w.writerow([n["net"], n["pins"], s.get("kind", ""), s.get("text", ""), s.get("sheet", ""),
+                                    s.get("x_mil", ""), s.get("y_mil", ""), " | ".join(n["flags"])])
+        else:
+            target.write_text(json.dumps(nets, indent=1, ensure_ascii=False), encoding="utf-8")
+        reply["file"] = str(target)
+        return json.dumps(reply, indent=1, ensure_ascii=False)
+    offset = max(0, int(offset))
+    page = nets[offset:offset + limit] if limit else nets[offset:]
+    if max_sources > 0:
+        page = [n if len(n["sources"]) <= max_sources else
+                {**n, "sources": n["sources"][:max_sources], "sources_omitted": len(n["sources"]) - max_sources,
+                 "sources_per_sheet": dict(Counter(s["sheet"] for s in n["sources"]))}
+                for n in page]
+    reply.update(offset=offset, returned=len(page),
+                 next_offset=offset + len(page) if offset + len(page) < len(nets) else None, nets=page)
+    return json.dumps(reply, indent=1, ensure_ascii=False)
 
 
 @_tool(read_only=True)
@@ -8515,7 +8864,27 @@ async def get_server_status(ctx: Context) -> str:
         "altium_found": os.path.exists(altium_bridge.config.altium_exe_path),
         "script_found": os.path.exists(altium_bridge.config.script_path),
     }
-    
+
+    # Altium's script engine leaks memory on every call (see MEMORY_SHARE_LIMIT),
+    # so show how close it is to the point where this server stops calling it.
+    resources = altium_resources()
+    if resources is None:
+        status["altium_running"] = False
+    else:
+        limit_mb = MEMORY_SHARE_LIMIT * resources["ram_mb"]
+        status["altium_running"] = True
+        status["altium_memory"] = {
+            "private_mb": round(resources["private_mb"]),
+            "limit_mb": round(limit_mb),
+            "percent_of_limit": round(100 * resources["private_mb"] / limit_mb),
+            "ram_mb": round(resources["ram_mb"]),
+            "user_objects": resources["user_objects"],
+            "user_object_quota": resources["quota"],
+        }
+        if resources["private_mb"] > 0.8 * limit_mb or resources["user_objects"] > 0.8 * (resources["quota"] - USER_OBJECT_RESERVE):
+            status["warning"] = ("Altium is near the limit at which this server stops calling it. "
+                                 "Save your work in Altium and restart it soon.")
+
     return json.dumps(status, indent=2)
 
 if __name__ == "__main__":

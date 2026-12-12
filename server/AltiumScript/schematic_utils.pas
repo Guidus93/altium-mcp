@@ -3788,6 +3788,88 @@ begin
     Result := True;
 end;
 
+// A line break in a note's text travels as ~1 (as Altium stores it in the file)
+function NoteBreaks(S: String): String;
+begin
+    Result := StringReplace(S, '~1', #13#10, REPLACEALL);
+end;
+
+// NOTEADD|x|y|width|height|font id|author|text: a note with its bottom left
+// corner at x, y, wrapped and clipped to its box like Altium's own
+function AddNote(Doc: ISch_Document; Rec: String; var Msg: String): Boolean;
+var
+    Note : ISch_Note;
+    X, Y : Integer;
+begin
+    Result := False;
+    X := SchField(Rec, 1, 0);
+    Y := SchField(Rec, 2, 0);
+    Note := SchServer.SchObjectFactory(eNote, eCreate_GlobalCopy);
+    if Note = nil then
+    begin
+        Msg := 'Altium could not create a note';
+        Exit;
+    end;
+    Note.Location := Point(X, Y);
+    Note.Corner := Point(X + SchField(Rec, 3, 0), Y + SchField(Rec, 4, 0));
+    Note.Text := NoteBreaks(GetFieldFromPipeString(Rec, 7));
+    Note.WordWrap := True;
+    Note.ClipToRect := True;
+    if SchField(Rec, 5, 0) > 0 then Note.FontId := SchField(Rec, 5, 0);
+    if GetFieldFromPipeString(Rec, 6) <> '' then Note.Author := GetFieldFromPipeString(Rec, 6);
+    SchRegister(Doc, Note);
+    Result := True;
+end;
+
+// NOTEEDIT|x|y|to_x|to_y|width|height|text: the note whose bottom left corner
+// is at x, y; empty fields keep the current value
+function EditNote(Doc: ISch_Document; Rec: String; var Msg: String): Boolean;
+var
+    Iterator : ISch_Iterator;
+    Note, Found : ISch_Note;
+    X, Y, Tol, W, H, TX, TY, n : Integer;
+begin
+    Result := False;
+    X := SchField(Rec, 1, 0);
+    Y := SchField(Rec, 2, 0);
+    Tol := MilsToCoord(1);
+    Found := nil;
+    n := 0;
+    Iterator := Doc.SchIterator_Create;
+    Iterator.AddFilter_ObjectSet(MkSet(eNote));
+    Note := Iterator.FirstSchObject;
+    while Note <> nil do
+    begin
+        if (Abs(Note.Location.X - X) <= Tol) and (Abs(Note.Location.Y - Y) <= Tol) then
+        begin
+            Found := Note;
+            n := n + 1;
+        end;
+        Note := Iterator.NextSchObject;
+    end;
+    Doc.SchIterator_Destroy(Iterator);
+    if Found = nil then
+    begin
+        Msg := 'no note with its bottom left corner at that point';
+        Exit;
+    end;
+    if n > 1 then
+    begin
+        Msg := IntToStr(n) + ' notes at that point';
+        Exit;
+    end;
+    SchBeginModify(Found);
+    W := SchField(Rec, 5, Found.Corner.X - Found.Location.X);
+    H := SchField(Rec, 6, Found.Corner.Y - Found.Location.Y);
+    TX := SchField(Rec, 3, Found.Location.X);
+    TY := SchField(Rec, 4, Found.Location.Y);
+    Found.Location := Point(TX, TY);
+    Found.Corner := Point(TX + W, TY + H);
+    if GetFieldFromPipeString(Rec, 7) <> '' then Found.Text := NoteBreaks(GetFieldFromPipeString(Rec, 7));
+    SchEndModify(Found);
+    Result := True;
+end;
+
 // One edit record; Msg says why it failed
 function ApplySchEdit(Doc: ISch_Document; Rec: String; var Msg: String): Boolean;
 var
@@ -3962,6 +4044,10 @@ begin
         Result := MoveWireVertex(Doc, Rec, Msg)
     else if Kind = 'LABELMOVE' then
         Result := MoveNetLabel(Doc, Rec, Msg)
+    else if Kind = 'NOTEADD' then
+        Result := AddNote(Doc, Rec, Msg)
+    else if Kind = 'NOTEEDIT' then
+        Result := EditNote(Doc, Rec, Msg)
     else
         Msg := 'unknown edit ' + Kind;
 end;

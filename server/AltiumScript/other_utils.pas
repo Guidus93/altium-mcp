@@ -462,6 +462,8 @@ begin
        (CommandName = 'get_erc_violations') or
        (CommandName = 'focus_document') or
        (CommandName = 'get_eco_source') or
+       (CommandName = 'export_project_data') or
+       (CommandName = 'export_net_sources') or
        (CommandName = 'get_eco_target') or
        (CommandName = 'list_open_documents') or
        (CommandName = 'reload_document') then
@@ -2037,6 +2039,161 @@ begin
         Classes.Free;
         Rooms.Free;
         NetClasses.Free;
+        Props.Free;
+    end;
+end;
+
+// ---------------------------------------------------------------- Bulk export
+//
+// Everything a reviewer usually asks for in one pass over the compiled
+// project: components with every parameter, pins with their flattened net, and
+// the variants. One compile and one read of each property, because Altium's
+// script engine keeps memory for every property read. The server writes the
+// files (export_project_data).
+function ExportProjectData(ProjectPath: String; IncludeParameters: Boolean): String;
+var
+    Project     : IProject;
+    Flat        : IDocument;
+    Comp        : IComponent;
+    ProjVariant : IProjectVariant;
+    Variation   : IComponentVariation;
+    I, J        : Integer;
+    Row, UId, Des, Sheet, Err, VarList : String;
+    Comps, Pins, Variants, Props : TStringList;
+begin
+    Project := TargetProject(ProjectPath, Err);
+    if Project = nil then
+    begin
+        Result := 'ERROR: ' + Err;
+        Exit;
+    end;
+    Project.DM_Compile;
+    Flat := Project.DM_DocumentFlattened;
+    if Flat = nil then
+    begin
+        Result := 'ERROR: the project did not compile';
+        Exit;
+    end;
+    Comps := TStringList.Create;
+    Pins := TStringList.Create;
+    Variants := TStringList.Create;
+    Props := TStringList.Create;
+    try
+        for I := 0 to Flat.DM_ComponentCount - 1 do
+        begin
+            Comp := Flat.DM_Components(I);
+            UId := Comp.DM_UniqueId;
+            Des := Comp.DM_PhysicalDesignator;
+            Sheet := ExtractFileName(Comp.DM_OwnerDocumentFullPath);
+            Row := EcoQuote(Des) + ',' + EcoQuote(Comp.DM_Comment) + ',' + EcoQuote(Comp.DM_Footprint) + ',' +
+                   EcoQuote(Comp.DM_LibraryReference) + ',' + EcoQuote(Sheet) + ',' + EcoQuote(UId);
+            if IncludeParameters then
+            begin
+                Row := Row + ',[';
+                for J := 0 to Comp.DM_ParameterCount - 1 do
+                begin
+                    if J > 0 then Row := Row + ',';
+                    Row := Row + '[' + EcoQuote(Comp.DM_Parameters(J).DM_Name) + ',' +
+                           EcoQuote(Comp.DM_Parameters(J).DM_Value) + ']';
+                end;
+                Row := Row + ']';
+            end;
+            Comps.Add('[' + Row + ']');
+            // An alternate part repeats its original's pins; send them once
+            if Pos('@', UId) > 0 then Continue;
+            for J := 0 to Comp.DM_PinCount - 1 do
+                Pins.Add('[' + EcoQuote(Des) + ',' + EcoQuote(Comp.DM_Pins(J).DM_PinNumber) + ',' +
+                         EcoQuote(Comp.DM_Pins(J).DM_PinName) + ',' +
+                         EcoQuote(Comp.DM_Pins(J).DM_FlattenedNetName) + ',' + EcoQuote(Sheet) + ']');
+        end;
+        for I := 0 to Project.DM_ProjectVariantCount - 1 do
+        begin
+            ProjVariant := Project.DM_ProjectVariants(I);
+            VarList := '';
+            for J := 0 to ProjVariant.DM_VariationCount - 1 do
+            begin
+                Variation := ProjVariant.DM_Variations(J);
+                if J > 0 then VarList := VarList + ',';
+                VarList := VarList + '[' + EcoQuote(Variation.DM_PhysicalDesignator) + ',' +
+                           EcoQuote(VariationKindName(Variation.DM_VariationKind)) + ']';
+            end;
+            Variants.Add('{"name": ' + EcoQuote(ProjVariant.DM_Description) + ', "variations": [' + VarList + ']}');
+        end;
+        AddJSONProperty(Props, 'project_path', Project.DM_ProjectFullPath);
+        AddProjectSheetStatus(Project, Props);
+        Props.Add(BuildJSONArray(Comps, 'components'));
+        Props.Add(BuildJSONArray(Pins, 'pins'));
+        Props.Add(BuildJSONArray(Variants, 'variants'));
+        Result := BuildJSONObject(Props);
+    finally
+        Comps.Free;
+        Pins.Free;
+        Variants.Free;
+        Props.Free;
+    end;
+end;
+
+// ---------------------------------------------------------------- Net name sources
+//
+// Which objects name each flattened net: net labels, power ports, ports and
+// sheet entries, with the sheet each sits on and where. Read from the compiled
+// project's nets, so the answer is what Altium itself decided, repeated
+// channels included. Each row: net|kind|text|sheet|x mil|y mil.
+function NetSourceRow(NetName, Kind: String; Item: INetItem): String;
+begin
+    Result := '[' + EcoQuote(NetName) + ',' + EcoQuote(Kind) + ',' + EcoQuote(Item.DM_NetName) + ',' +
+              EcoQuote(ExtractFileName(Item.DM_OwnerDocumentFullPath)) + ',' +
+              IntToStr(Round(Item.DM_LocationX / 10000)) + ',' + IntToStr(Round(Item.DM_LocationY / 10000)) + ']';
+end;
+
+function ExportNetSources(ProjectPath: String): String;
+var
+    Project : IProject;
+    Flat    : IDocument;
+    Net     : INet;
+    I, J    : Integer;
+    Err, NetName : String;
+    Rows, Nets, Props : TStringList;
+begin
+    Project := TargetProject(ProjectPath, Err);
+    if Project = nil then
+    begin
+        Result := 'ERROR: ' + Err;
+        Exit;
+    end;
+    Project.DM_Compile;
+    Flat := Project.DM_DocumentFlattened;
+    if Flat = nil then
+    begin
+        Result := 'ERROR: the project did not compile';
+        Exit;
+    end;
+    Rows := TStringList.Create;
+    Nets := TStringList.Create;
+    Props := TStringList.Create;
+    try
+        for I := 0 to Flat.DM_NetCount - 1 do
+        begin
+            Net := Flat.DM_Nets(I);
+            NetName := Net.DM_NetName;
+            Nets.Add('[' + EcoQuote(NetName) + ',' + IntToStr(Net.DM_PinCount) + ']');
+            for J := 0 to Net.DM_NetLabelCount - 1 do
+                Rows.Add(NetSourceRow(NetName, 'net_label', Net.DM_NetLabels(J)));
+            for J := 0 to Net.DM_PowerObjectCount - 1 do
+                Rows.Add(NetSourceRow(NetName, 'power_port', Net.DM_PowerObjects(J)));
+            for J := 0 to Net.DM_PortCount - 1 do
+                Rows.Add(NetSourceRow(NetName, 'port', Net.DM_Ports(J)));
+            for J := 0 to Net.DM_SheetEntryCount - 1 do
+                Rows.Add(NetSourceRow(NetName, 'sheet_entry', Net.DM_SheetEntries(J)));
+        end;
+        AddJSONProperty(Props, 'project_path', Project.DM_ProjectFullPath);
+        AddProjectSheetStatus(Project, Props);
+        Props.Add(BuildJSONArray(Nets, 'nets'));
+        Props.Add(BuildJSONArray(Rows, 'sources'));
+        Result := BuildJSONObject(Props);
+    finally
+        Rows.Free;
+        Nets.Free;
         Props.Free;
     end;
 end;

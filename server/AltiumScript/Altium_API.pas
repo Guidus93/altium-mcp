@@ -1887,6 +1887,11 @@ begin
             Result := ExecuteGetProjectComponents(RequestData);
         'get_erc_violations':
             Result := ExecuteGetERCViolations(RequestData);
+        'export_net_sources':
+            Result := ExportNetSources(RequestText(RequestData, 'project_path', ''));
+        'export_project_data':
+            Result := ExportProjectData(RequestText(RequestData, 'project_path', ''),
+                                        LowerCase(RequestText(RequestData, 'include_parameters', 'true')) = 'true');
         'get_eco_source':
             Result := GetEcoSource(RequestText(RequestData, 'project_path', ''));
         'get_eco_target':

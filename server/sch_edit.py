@@ -50,6 +50,8 @@ OPS = {
     "edit_sheet_entry": (("sheet", "name"), ("side", "distance", "io_type", "style", "new_name")),
     "move_wire_vertex": (("x", "y", "to_x", "to_y"), ()),
     "move_net_label": (("x", "y"), ("text", "to_x", "to_y", "orientation", "justification", "snap_to_wire_end")),
+    "add_note": (("x", "y", "width", "height", "text"), ("font_id", "author", "allow_overflow")),
+    "edit_note": (("x", "y"), ("to_x", "to_y", "width", "height", "text", "allow_overflow")),
     "place_component": (("library", "symbol", "designator", "x", "y"),
                         ("rotation", "mirror", "comment",
                          # filled in from a DbLib row by dblib.place_operation
@@ -66,6 +68,14 @@ def _text(v, what) -> str:
     if any(c in s for c in "|\r\n"):
         raise OpError(f"{what} cannot contain '|' or a line break")
     return s
+
+
+def _note_text(v, what) -> str:
+    """Note text: a line break (a real one, or \\n) travels as ~1."""
+    s = str(v).replace("\r\n", "\n").replace("\\n", "\n")
+    if "|" in s or "~1" in s:
+        raise OpError(f"{what} cannot contain '|' or '~1'")
+    return s.replace("\n", "~1")
 
 
 def _flag(v) -> str:
@@ -287,6 +297,15 @@ def encode_operations(operations: list, unit: str = "mil") -> Tuple[List[str], s
                 if not isinstance(pts, list) or len(pts) < 2 or any(len(p) != 2 for p in pts):
                     raise OpError("points is a list of at least two [x, y]")
                 lines.append("|".join(["WIRE"] + [c(v) for p in pts for v in p]))
+            elif kind == "add_note":
+                lines.append("|".join(["NOTEADD", c(op["x"]), c(op["y"]), c(op["width"]), c(op["height"]),
+                                       str(_int_in(op.get("font_id", 0), 0, 255, "font_id")),
+                                       _text(op.get("author", ""), "author"), _note_text(op["text"], "text")]))
+            elif kind == "edit_note":
+                opt = lambda k: c(op[k]) if op.get(k) is not None else ""
+                lines.append("|".join(["NOTEEDIT", c(op["x"]), c(op["y"]), opt("to_x"), opt("to_y"),
+                                       opt("width"), opt("height"),
+                                       _note_text(op["text"], "text") if op.get("text") else ""]))
             elif kind == "add_net_label":
                 lines.append("|".join(["LABEL", c(op["x"]), c(op["y"]),
                                        str(_int_in(op.get("orientation", 0), 0, 3, "orientation")),
